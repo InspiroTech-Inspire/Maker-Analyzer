@@ -1,0 +1,26 @@
+import { createTRPCReact } from "@trpc/react-query";
+import { httpBatchLink } from "@trpc/client";
+// Import type-only from the backend to keep full end-to-end type safety.
+// In the monorepo this resolves via a TS path or workspace reference;
+// see README for the two supported wiring approaches.
+import type { AppRouter } from "../../../backend/src/index";
+
+export const trpc = createTRPCReact<AppRouter>();
+
+const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:4000";
+
+export function getTrpcClient() {
+  return trpc.createClient({
+    links: [
+      httpBatchLink({
+        url: `${API_URL}/trpc`,
+        headers: () => {
+          const token = localStorage.getItem("auth_token");
+          return token ? { authorization: `Bearer ${token}` } : {};
+        },
+      }),
+    ],
+  });
+}
+
+export const WS_URL = import.meta.env.VITE_WS_URL ?? "ws://localhost:4001";

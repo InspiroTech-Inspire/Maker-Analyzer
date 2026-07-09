@@ -1,0 +1,21 @@
+import { mysqlTable, int, varchar, timestamp, decimal, text, mysqlEnum } from "drizzle-orm/mysql-core";
+import { users } from "./users";
+
+export const ASSET_CLASS_VALUES = ["forex", "metals", "crypto", "indices", "commodities", "stocks"] as const;
+
+export const watchlist = mysqlTable("watchlist", {
+  id: int("id").primaryKey().autoincrement(),
+  userId: int("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  symbol: varchar("symbol", { length: 20 }).notNull(),
+  displayName: varchar("display_name", { length: 100 }).notNull(),
+  assetClass: mysqlEnum("asset_class", ASSET_CLASS_VALUES).notNull(),
+  notes: text("notes"),
+  alertPriceAbove: decimal("alert_price_above", { precision: 18, scale: 8 }),
+  alertPriceBelow: decimal("alert_price_below", { precision: 18, scale: 8 }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export type WatchlistRow = typeof watchlist.$inferSelect;
+export type NewWatchlistRow = typeof watchlist.$inferInsert;

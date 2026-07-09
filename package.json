@@ -1,0 +1,113 @@
+import { useState } from "react";
+import { Star, Trash2, Plus } from "lucide-react";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Select } from "@/components/ui/select";
+import { Label } from "@/components/ui/label";
+import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "@/components/ui/table";
+import { trpc } from "@/lib/trpc";
+import { DEFAULT_ASSETS } from "@market-analyzer/shared";
+
+export default function Watchlist() {
+  const [symbol, setSymbol] = useState(DEFAULT_ASSETS[0].symbol);
+  const utils = trpc.useUtils();
+
+  const { data: items, isLoading, error } = trpc.watchlist.list.useQuery();
+  const addMutation = trpc.watchlist.add.useMutation({
+    onSuccess: () => utils.watchlist.list.invalidate(),
+  });
+  const removeMutation = trpc.watchlist.remove.useMutation({
+    onSuccess: () => utils.watchlist.list.invalidate(),
+  });
+
+  function handleAdd() {
+    const asset = DEFAULT_ASSETS.find((a) => a.symbol === symbol);
+    if (!asset) return;
+    addMutation.mutate({ symbol: asset.symbol, displayName: asset.displayName, assetClass: asset.assetClass });
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-xl font-semibold">Watchlist</h1>
+        <p className="text-sm text-muted-foreground">Track the assets you care about most.</p>
+      </div>
+
+      {error && (
+        <Card>
+          <CardContent className="pt-4 text-sm text-muted-foreground">
+            Sign in to create and manage a personal watchlist. This feature requires authentication — see the backend's
+            <code className="mx-1 rounded bg-secondary px-1 py-0.5 text-xs">routes/trpc.ts</code> for wiring up real auth.
+          </CardContent>
+        </Card>
+      )}
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Add Symbol</CardTitle>
+        </CardHeader>
+        <CardContent className="flex items-end gap-4">
+          <div className="w-64">
+            <Label>Symbol</Label>
+            <Select value={symbol} onChange={(e) => setSymbol(e.target.value)} className="mt-1">
+              {DEFAULT_ASSETS.map((a) => (
+                <option key={a.symbol} value={a.symbol}>
+                  {a.displayName}
+                </option>
+              ))}
+            </Select>
+          </div>
+          <Button onClick={handleAdd} disabled={addMutation.isPending}>
+            <Plus className="h-4 w-4" />
+            Add to Watchlist
+          </Button>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Star className="h-4 w-4 text-primary" />
+            Tracked Assets
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {isLoading && <p className="py-6 text-center text-sm text-muted-foreground">Loading…</p>}
+          {!isLoading && !error && (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Symbol</TableHead>
+                  <TableHead>Asset Class</TableHead>
+                  <TableHead>Added</TableHead>
+                  <TableHead className="text-right">Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {items?.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={4} className="text-center text-muted-foreground">
+                      No symbols yet.
+                    </TableCell>
+                  </TableRow>
+                )}
+                {items?.map((item) => (
+                  <TableRow key={item.id}>
+                    <TableCell className="font-medium">{item.displayName}</TableCell>
+                    <TableCell className="capitalize text-muted-foreground">{item.assetClass}</TableCell>
+                    <TableCell className="text-muted-foreground">{new Date(item.createdAt).toLocaleDateString()}</TableCell>
+                    <TableCell className="text-right">
+                      <Button variant="ghost" size="icon" onClick={() => removeMutation.mutate({ id: item.id })}>
+                        <Trash2 className="h-4 w-4 text-bearish" />
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

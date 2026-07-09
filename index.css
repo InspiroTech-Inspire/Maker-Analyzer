@@ -1,0 +1,43 @@
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { Progress } from "@/components/ui/progress";
+import { TIMEFRAME_LABELS } from "@market-analyzer/shared";
+import type { MultiTimeframeReport } from "@market-analyzer/shared";
+
+export function MultiTimeframePanel({ report }: { report: MultiTimeframeReport }) {
+  const scorePercent = (report.confluenceScore + 100) / 2; // map -100..100 -> 0..100
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Multi-Timeframe Confluence — {report.symbol}</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-6">
+        <div>
+          <div className="mb-1.5 flex items-center justify-between text-sm">
+            <span className="text-muted-foreground">Bearish</span>
+            <span className="font-mono font-semibold">{report.confluenceScore}</span>
+            <span className="text-muted-foreground">Bullish</span>
+          </div>
+          <Progress
+            value={scorePercent}
+            indicatorClassName={report.confluenceScore >= 0 ? "bg-bullish" : "bg-bearish"}
+          />
+          <p className="mt-2 text-sm text-muted-foreground">{report.confluenceSummary}</p>
+        </div>
+
+        <div className="space-y-2">
+          {report.timeframes.map((tf) => (
+            <div key={tf.timeframe} className="flex items-center justify-between rounded-md border border-border bg-secondary/40 px-3 py-2">
+              <div className="flex items-center gap-3">
+                <span className="w-16 text-sm font-medium">{TIMEFRAME_LABELS[tf.timeframe]}</span>
+                <span className="text-xs capitalize text-muted-foreground">{tf.trend.replace("_", " ")}</span>
+              </div>
+              <Badge variant={tf.overallBias as any}>{tf.overallBias.replace("_", " ")}</Badge>
+            </div>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}

@@ -1,0 +1,174 @@
+import { z } from "zod";
+import { router, publicProcedure } from "./trpc";
+import { fetchCandles } from "./marketData";
+import { buildIndicatorSnapshot, generateSignals, computeConfluence } from "../services/technicalAnalysis";
+import { detectPatterns, findSupportResistance } from "../services/patternDetection";
+import { buildMultiTimeframeReport } from "../services/multiTimeframe";
+import { db } from "../config/database";
+import { analyses } from "../db/schema";
+import { desc, eq } from "drizzle-orm";
+import type { AnalysisResult, Candle, ScannerResult, Timeframe } from "@market-analyzer/shared";
+import { DEFAULT_ASSETS } from "@market-analyzer/shared";
+
+const timeframeSchema = z.enum(["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"]);
+
+export const analysisRouter = router({
+  /** Full single-timeframe analysis: indicators, signals, patterns, support/resistance. */
+  analyzeSymbol: publicProcedure
+    .input(z.object({ symbol: z.string(), timeframe: timeframeSchema, persist: z.boolean().default(false) }))
+    .mutation(async ({ input }) => {
+      const candles = await fetchCandles(input.symbol, input.timeframe, 250);
+      const result = runFullAnalysis(input.symbol, input.timeframe, candles);
+
+      if (input.persist) {
+        await db.insert(analyses).values({
+          symbol: result.symbol,
+          timeframe: result.timeframe,
+          overallBias: result.overallBias,
+          confluenceScore: computeConfluence(result.signals).score,
+          payload: result,
+        });
+      }
+
+      return result;
+    }),
+
+  /** Multi-timeframe confluence report across several timeframes at once. */
+  multiTimeframe: publicProcedure
+    .input(
+      z.object({
+        symbol: z.string(),
+        timeframes: z.array(timeframeSchema).default(["15m", "1h", "4h", "1d"]),
+      })
+    )
+    .mutation(async ({ input }) => {
+      const candlesByTimeframe: Partial<Record<Timeframe, Candle[]>> = {};
+      await Promise.all(
+        input.timeframes.map(async (tf) => {
+          try {
+            candlesByTimeframe[tf] = await fetchCandles(input.symbol, tf, 250);
+          } catch {
+            // If one timeframe fails to fetch, continue with the rest.
+          }
+        })
+      );
+      return buildMultiTimeframeReport(input.symbol, candlesByTimeframe);
+    }),
+
+  /** Scans a list of assets against simple screening criteria. */
+  scan: publicProcedure
+    .input(
+      z.object({
+        assetClass: z.enum(["forex", "metals", "crypto", "indices", "commodities", "stocks"]).optional(),
+        timeframe: timeframeSchema.default("1h"),
+        minRsi: z.number().optional(),
+        maxRsi: z.number().optional(),
+        minConfluenceScore: z.number().optional(),
+        trend: z.enum(["uptrend", "downtrend", "sideways"]).optional(),
+      })
+    )
+    .mutation(async ({ input }) => {
+      const candidates = DEFAULT_ASSETS.filter((a) => !input.assetClass || a.assetClass === input.assetClass);
+      const results: ScannerResult[] = [];
+
+      for (const asset of candidates) {
+        try {
+          const candles = await fetchCandles(asset.symbol, input.timeframe, 100);
+          if (candles.length < 30) continue;
+
+          const snapshot = buildIndicatorSnapshot(candles);
+          const currentPrice = candles.at(-1)!.close;
+          const previousClose = candles.at(-2)?.close ?? currentPrice;
+          const signals = generateSignals(snapshot, currentPrice);
+          const { score, bias } = computeConfluence(signals);
+
+          const matchedCriteria: string[] = [];
+          let matches = true;
+
+          if (input.minRsi !== undefined) {
+            if (snapshot.rsi14 !== null && snapshot.rsi14 >= input.minRsi) matchedCriteria.push(`RSI >= ${input.minRsi}`);
+            else matches = false;
+          }
+          if (input.maxRsi !== undefined) {
+            if (snapshot.rsi14 !== null && snapshot.rsi14 <= input.maxRsi) matchedCriteria.push(`RSI <= ${input.maxRsi}`);
+            else matches = false;
+          }
+          if (input.minConfluenceScore !== undefined) {
+            if (score >= input.minConfluenceScore) matchedCriteria.push(`Confluence >= ${input.minConfluenceScore}`);
+            else matches = false;
+          }
+
+          if (matches) {
+            results.push({
+              symbol: asset.symbol,
+              displayName: asset.displayName,
+              assetClass: asset.assetClass,
+              price: currentPrice,
+              changePercent: previousClose === 0 ? 0 : ((currentPrice - previousClose) / previousClose) * 100,
+              overallBias: bias,
+              matchedCriteria,
+              timestamp: Date.now(),
+            });
+          }
+        } catch {
+          // Skip assets whose data couldn't be fetched (e.g. missing API key, rate limit).
+          continue;
+        }
+      }
+
+      return results.sort((a, b) => Math.abs(b.changePercent) - Math.abs(a.changePercent));
+    }),
+
+  /** Retrieves recently persisted analyses, optionally filtered by symbol. */
+  recent: publicProcedure
+    .input(z.object({ symbol: z.string().optional(), limit: z.number().min(1).max(100).default(20) }))
+    .query(async ({ input }) => {
+      const query = db.select().from(analyses).orderBy(desc(analyses.generatedAt)).limit(input.limit);
+      const rows = input.symbol ? await query.where(eq(analyses.symbol, input.symbol)) : await query;
+      return rows;
+    }),
+});
+
+function runFullAnalysis(symbol: string, timeframe: Timeframe, candles: Candle[]): AnalysisResult {
+  const snapshot = buildIndicatorSnapshot(candles);
+  const currentPrice = candles.at(-1)?.close ?? 0;
+  const signals = generateSignals(snapshot, currentPrice);
+  const patterns = detectPatterns(candles);
+  const { support, resistance } = findSupportResistance(candles);
+  const { bias } = computeConfluence(signals);
+
+  const bullishPatterns = patterns.filter((p) => p.direction === "bullish").length;
+  const bearishPatterns = patterns.filter((p) => p.direction === "bearish").length;
+
+  const summary = buildSummary(symbol, timeframe, bias, signals.length, bullishPatterns, bearishPatterns);
+
+  return {
+    symbol,
+    timeframe,
+    generatedAt: Date.now(),
+    indicators: snapshot,
+    signals,
+    patterns,
+    supportLevels: support,
+    resistanceLevels: resistance,
+    overallBias: bias,
+    summary,
+  };
+}
+
+function buildSummary(
+  symbol: string,
+  timeframe: Timeframe,
+  bias: string,
+  signalCount: number,
+  bullishPatterns: number,
+  bearishPatterns: number
+): string {
+  const biasLabel = bias.replace("_", " ");
+  let patternNote = "no clear chart patterns detected";
+  if (bullishPatterns > bearishPatterns) patternNote = `${bullishPatterns} bullish pattern(s) detected`;
+  else if (bearishPatterns > bullishPatterns) patternNote = `${bearishPatterns} bearish pattern(s) detected`;
+  else if (bullishPatterns > 0) patternNote = "mixed bullish/bearish patterns detected";
+
+  return `${symbol} on the ${timeframe} timeframe shows an overall ${biasLabel} bias across ${signalCount} indicators, with ${patternNote}.`;
+}

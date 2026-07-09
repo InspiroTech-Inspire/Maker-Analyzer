@@ -1,0 +1,21 @@
+import { mysqlTable, int, varchar, timestamp, json, mysqlEnum, float } from "drizzle-orm/mysql-core";
+import { users } from "./users";
+import { TIMEFRAMES } from "@market-analyzer/shared";
+
+export const TIMEFRAME_VALUES = TIMEFRAMES as unknown as [string, ...string[]];
+export const SIGNAL_VALUES = ["strong_buy", "buy", "neutral", "sell", "strong_sell"] as const;
+
+export const analyses = mysqlTable("analyses", {
+  id: int("id").primaryKey().autoincrement(),
+  userId: int("user_id").references(() => users.id, { onDelete: "set null" }),
+  symbol: varchar("symbol", { length: 20 }).notNull(),
+  timeframe: mysqlEnum("timeframe", TIMEFRAME_VALUES).notNull(),
+  overallBias: mysqlEnum("overall_bias", SIGNAL_VALUES).notNull(),
+  confluenceScore: float("confluence_score"),
+  // Full structured payload: indicators, signals, patterns, support/resistance, summary
+  payload: json("payload").notNull(),
+  generatedAt: timestamp("generated_at").defaultNow().notNull(),
+});
+
+export type AnalysisRow = typeof analyses.$inferSelect;
+export type NewAnalysisRow = typeof analyses.$inferInsert;

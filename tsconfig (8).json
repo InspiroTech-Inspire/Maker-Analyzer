@@ -1,0 +1,491 @@
+import type {
+  Candle,
+  IndicatorPoint,
+  MACDResult,
+  BollingerBandsResult,
+  StochasticResult,
+  IndicatorSnapshot,
+  IndicatorSignal,
+  SignalStrength,
+} from "@market-analyzer/shared";
+import { INDICATOR_DEFAULTS, round, scoreToSignal } from "@market-analyzer/shared";
+
+// ============================================================================
+// Core moving averages
+// ============================================================================
+
+export function sma(values: number[], period: number): (number | null)[] {
+  const result: (number | null)[] = new Array(values.length).fill(null);
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    sum += values[i];
+    if (i >= period) sum -= values[i - period];
+    if (i >= period - 1) result[i] = round(sum / period, 6);
+  }
+  return result;
+}
+
+export function ema(values: number[], period: number): (number | null)[] {
+  const result: (number | null)[] = new Array(values.length).fill(null);
+  const k = 2 / (period + 1);
+  let prevEma: number | null = null;
+  for (let i = 0; i < values.length; i++) {
+    if (i === period - 1) {
+      // seed with SMA of the first `period` values
+      const seed = values.slice(0, period).reduce((a, b) => a + b, 0) / period;
+      prevEma = seed;
+      result[i] = round(seed, 6);
+    } else if (i >= period && prevEma !== null) {
+      const next = values[i] * k + prevEma * (1 - k);
+      prevEma = next;
+      result[i] = round(next, 6);
+    }
+  }
+  return result;
+}
+
+// ============================================================================
+// RSI (Wilder's smoothing)
+// ============================================================================
+
+export function rsi(closes: number[], period: number = INDICATOR_DEFAULTS.RSI_PERIOD): (number | null)[] {
+  const result: (number | null)[] = new Array(closes.length).fill(null);
+  if (closes.length < period + 1) return result;
+
+  let gainSum = 0;
+  let lossSum = 0;
+  for (let i = 1; i <= period; i++) {
+    const change = closes[i] - closes[i - 1];
+    if (change > 0) gainSum += change;
+    else lossSum += Math.abs(change);
+  }
+  let avgGain = gainSum / period;
+  let avgLoss = lossSum / period;
+
+  result[period] = computeRsiValue(avgGain, avgLoss);
+
+  for (let i = period + 1; i < closes.length; i++) {
+    const change = closes[i] - closes[i - 1];
+    const gain = change > 0 ? change : 0;
+    const loss = change < 0 ? Math.abs(change) : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+    result[i] = computeRsiValue(avgGain, avgLoss);
+  }
+
+  return result;
+}
+
+function computeRsiValue(avgGain: number, avgLoss: number): number {
+  if (avgLoss === 0) return 100;
+  const rs = avgGain / avgLoss;
+  return round(100 - 100 / (1 + rs), 2);
+}
+
+// ============================================================================
+// MACD
+// ============================================================================
+
+export function macd(
+  closes: number[],
+  timestamps: number[],
+  fastPeriod: number = INDICATOR_DEFAULTS.EMA_FAST,
+  slowPeriod: number = INDICATOR_DEFAULTS.EMA_SLOW,
+  signalPeriod: number = INDICATOR_DEFAULTS.MACD_SIGNAL
+): MACDResult {
+  const fastEma = ema(closes, fastPeriod);
+  const slowEma = ema(closes, slowPeriod);
+
+  const macdLineValues: (number | null)[] = closes.map((_, i) => {
+    if (fastEma[i] === null || slowEma[i] === null) return null;
+    return round((fastEma[i] as number) - (slowEma[i] as number), 6);
+  });
+
+  // Signal line = EMA of macd line (over the non-null portion)
+  const firstValid = macdLineValues.findIndex((v) => v !== null);
+  const validMacd = firstValid >= 0 ? (macdLineValues.slice(firstValid) as number[]) : [];
+  const signalRaw = ema(validMacd, signalPeriod);
+
+  const signalLineValues: (number | null)[] = new Array(closes.length).fill(null);
+  if (firstValid >= 0) {
+    for (let i = 0; i < signalRaw.length; i++) {
+      signalLineValues[firstValid + i] = signalRaw[i];
+    }
+  }
+
+  const macdLine: IndicatorPoint[] = [];
+  const signalLine: IndicatorPoint[] = [];
+  const histogram: IndicatorPoint[] = [];
+
+  for (let i = 0; i < closes.length; i++) {
+    if (macdLineValues[i] !== null) {
+      macdLine.push({ timestamp: timestamps[i], value: macdLineValues[i] as number });
+    }
+    if (signalLineValues[i] !== null) {
+      signalLine.push({ timestamp: timestamps[i], value: signalLineValues[i] as number });
+    }
+    if (macdLineValues[i] !== null && signalLineValues[i] !== null) {
+      histogram.push({
+        timestamp: timestamps[i],
+        value: round((macdLineValues[i] as number) - (signalLineValues[i] as number), 6),
+      });
+    }
+  }
+
+  return { macdLine, signalLine, histogram };
+}
+
+// ============================================================================
+// Bollinger Bands
+// ============================================================================
+
+export function bollingerBands(
+  closes: number[],
+  timestamps: number[],
+  period: number = INDICATOR_DEFAULTS.BOLLINGER_PERIOD,
+  stdDevMultiplier: number = INDICATOR_DEFAULTS.BOLLINGER_STD_DEV
+): BollingerBandsResult {
+  const middleRaw = sma(closes, period);
+  const upper: IndicatorPoint[] = [];
+  const middle: IndicatorPoint[] = [];
+  const lower: IndicatorPoint[] = [];
+
+  for (let i = 0; i < closes.length; i++) {
+    if (middleRaw[i] === null || i < period - 1) continue;
+    const window = closes.slice(i - period + 1, i + 1);
+    const mean = middleRaw[i] as number;
+    const variance = window.reduce((sum, v) => sum + (v - mean) ** 2, 0) / period;
+    const stdDev = Math.sqrt(variance);
+
+    middle.push({ timestamp: timestamps[i], value: mean });
+    upper.push({ timestamp: timestamps[i], value: round(mean + stdDevMultiplier * stdDev, 6) });
+    lower.push({ timestamp: timestamps[i], value: round(mean - stdDevMultiplier * stdDev, 6) });
+  }
+
+  return { upper, middle, lower };
+}
+
+// ============================================================================
+// ATR (Average True Range) - Wilder's smoothing
+// ============================================================================
+
+export function atr(candles: Candle[], period: number = INDICATOR_DEFAULTS.ATR_PERIOD): (number | null)[] {
+  const result: (number | null)[] = new Array(candles.length).fill(null);
+  if (candles.length < period + 1) return result;
+
+  const trueRanges: number[] = [];
+  for (let i = 1; i < candles.length; i++) {
+    const { high, low } = candles[i];
+    const prevClose = candles[i - 1].close;
+    const tr = Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose));
+    trueRanges.push(tr);
+  }
+
+  let avgTr = trueRanges.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  result[period] = round(avgTr, 6);
+
+  for (let i = period; i < trueRanges.length; i++) {
+    avgTr = (avgTr * (period - 1) + trueRanges[i]) / period;
+    result[i + 1] = round(avgTr, 6);
+  }
+
+  return result;
+}
+
+// ============================================================================
+// Stochastic Oscillator
+// ============================================================================
+
+export function stochastic(
+  candles: Candle[],
+  timestamps: number[],
+  kPeriod: number = INDICATOR_DEFAULTS.STOCHASTIC_K_PERIOD,
+  dPeriod: number = INDICATOR_DEFAULTS.STOCHASTIC_D_PERIOD
+): StochasticResult {
+  const kValues: (number | null)[] = new Array(candles.length).fill(null);
+
+  for (let i = kPeriod - 1; i < candles.length; i++) {
+    const window = candles.slice(i - kPeriod + 1, i + 1);
+    const highestHigh = Math.max(...window.map((c) => c.high));
+    const lowestLow = Math.min(...window.map((c) => c.low));
+    const close = candles[i].close;
+    const k = highestHigh === lowestLow ? 50 : ((close - lowestLow) / (highestHigh - lowestLow)) * 100;
+    kValues[i] = round(k, 2);
+  }
+
+  const k: IndicatorPoint[] = [];
+  kValues.forEach((v, i) => {
+    if (v !== null) k.push({ timestamp: timestamps[i], value: v });
+  });
+
+  const kOnly = k.map((p) => p.value);
+  const dRaw = sma(kOnly, dPeriod);
+  const d: IndicatorPoint[] = [];
+  dRaw.forEach((v, i) => {
+    if (v !== null) d.push({ timestamp: k[i].timestamp, value: v });
+  });
+
+  return { k, d };
+}
+
+// ============================================================================
+// ADX (Average Directional Index) - trend strength
+// ============================================================================
+
+export function adx(candles: Candle[], period: number = INDICATOR_DEFAULTS.ADX_PERIOD): (number | null)[] {
+  const result: (number | null)[] = new Array(candles.length).fill(null);
+  if (candles.length < period * 2) return result;
+
+  const plusDM: number[] = [0];
+  const minusDM: number[] = [0];
+  const tr: number[] = [0];
+
+  for (let i = 1; i < candles.length; i++) {
+    const upMove = candles[i].high - candles[i - 1].high;
+    const downMove = candles[i - 1].low - candles[i].low;
+    plusDM.push(upMove > downMove && upMove > 0 ? upMove : 0);
+    minusDM.push(downMove > upMove && downMove > 0 ? downMove : 0);
+    tr.push(
+      Math.max(
+        candles[i].high - candles[i].low,
+        Math.abs(candles[i].high - candles[i - 1].close),
+        Math.abs(candles[i].low - candles[i - 1].close)
+      )
+    );
+  }
+
+  const smoothedTr = wilderSmooth(tr, period);
+  const smoothedPlusDM = wilderSmooth(plusDM, period);
+  const smoothedMinusDM = wilderSmooth(minusDM, period);
+
+  const dx: (number | null)[] = new Array(candles.length).fill(null);
+  for (let i = 0; i < candles.length; i++) {
+    if (smoothedTr[i] === null || smoothedTr[i] === 0) continue;
+    const plusDI = ((smoothedPlusDM[i] as number) / (smoothedTr[i] as number)) * 100;
+    const minusDI = ((smoothedMinusDM[i] as number) / (smoothedTr[i] as number)) * 100;
+    const sum = plusDI + minusDI;
+    dx[i] = sum === 0 ? 0 : (Math.abs(plusDI - minusDI) / sum) * 100;
+  }
+
+  const validDx = dx.filter((v): v is number => v !== null);
+  const firstValidIdx = dx.findIndex((v) => v !== null);
+  if (firstValidIdx === -1 || validDx.length < period) return result;
+
+  let adxSeed = validDx.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  result[firstValidIdx + period - 1] = round(adxSeed, 2);
+
+  for (let i = period; i < validDx.length; i++) {
+    adxSeed = (adxSeed * (period - 1) + validDx[i]) / period;
+    result[firstValidIdx + i] = round(adxSeed, 2);
+  }
+
+  return result;
+}
+
+function wilderSmooth(values: number[], period: number): (number | null)[] {
+  const result: (number | null)[] = new Array(values.length).fill(null);
+  let sum = values.slice(0, period).reduce((a, b) => a + b, 0);
+  result[period - 1] = sum;
+  for (let i = period; i < values.length; i++) {
+    sum = sum - sum / period + values[i];
+    result[i] = sum;
+  }
+  return result;
+}
+
+// ============================================================================
+// VWAP (Volume Weighted Average Price) - typically session-based
+// ============================================================================
+
+export function vwap(candles: Candle[]): (number | null)[] {
+  const result: (number | null)[] = new Array(candles.length).fill(null);
+  let cumulativePV = 0;
+  let cumulativeVolume = 0;
+
+  for (let i = 0; i < candles.length; i++) {
+    const typicalPrice = (candles[i].high + candles[i].low + candles[i].close) / 3;
+    cumulativePV += typicalPrice * candles[i].volume;
+    cumulativeVolume += candles[i].volume;
+    result[i] = cumulativeVolume === 0 ? null : round(cumulativePV / cumulativeVolume, 6);
+  }
+
+  return result;
+}
+
+// ============================================================================
+// Snapshot builder: computes the latest value of every indicator
+// ============================================================================
+
+export function buildIndicatorSnapshot(candles: Candle[]): IndicatorSnapshot {
+  const closes = candles.map((c) => c.close);
+  const timestamps = candles.map((c) => c.timestamp);
+  const last = (arr: (number | null)[]) => (arr.length ? arr[arr.length - 1] : null);
+
+  const rsiSeries = rsi(closes);
+  const sma20Series = sma(closes, INDICATOR_DEFAULTS.SMA_SHORT);
+  const sma50Series = sma(closes, INDICATOR_DEFAULTS.SMA_MEDIUM);
+  const sma200Series = sma(closes, INDICATOR_DEFAULTS.SMA_LONG);
+  const ema12Series = ema(closes, INDICATOR_DEFAULTS.EMA_FAST);
+  const ema26Series = ema(closes, INDICATOR_DEFAULTS.EMA_SLOW);
+  const macdResult = macd(closes, timestamps);
+  const bbResult = bollingerBands(closes, timestamps);
+  const atrSeries = atr(candles);
+  const stochResult = stochastic(candles, timestamps);
+  const adxSeries = adx(candles);
+  const vwapSeries = vwap(candles);
+
+  const lastMacd = macdResult.macdLine.at(-1);
+  const lastSignal = macdResult.signalLine.at(-1);
+  const lastHist = macdResult.histogram.at(-1);
+
+  const lastBbUpper = bbResult.upper.at(-1);
+  const lastBbMiddle = bbResult.middle.at(-1);
+  const lastBbLower = bbResult.lower.at(-1);
+
+  const lastK = stochResult.k.at(-1);
+  const lastD = stochResult.d.at(-1);
+
+  return {
+    rsi14: last(rsiSeries),
+    sma20: last(sma20Series),
+    sma50: last(sma50Series),
+    sma200: last(sma200Series),
+    ema12: last(ema12Series),
+    ema26: last(ema26Series),
+    macd:
+      lastMacd && lastSignal && lastHist
+        ? { macd: lastMacd.value, signal: lastSignal.value, histogram: lastHist.value }
+        : null,
+    bollingerBands:
+      lastBbUpper && lastBbMiddle && lastBbLower
+        ? {
+            upper: lastBbUpper.value,
+            middle: lastBbMiddle.value,
+            lower: lastBbLower.value,
+            bandwidth: round(((lastBbUpper.value - lastBbLower.value) / lastBbMiddle.value) * 100, 2),
+          }
+        : null,
+    atr14: last(atrSeries),
+    stochastic: lastK && lastD ? { k: lastK.value, d: lastD.value } : null,
+    adx14: last(adxSeries),
+    vwap: last(vwapSeries),
+  };
+}
+
+// ============================================================================
+// Signal generation: converts raw indicator values into buy/sell signals
+// ============================================================================
+
+export function generateSignals(snapshot: IndicatorSnapshot, currentPrice: number): IndicatorSignal[] {
+  const signals: IndicatorSignal[] = [];
+
+  if (snapshot.rsi14 !== null) {
+    let signal: SignalStrength = "neutral";
+    if (snapshot.rsi14 >= 70) signal = "sell";
+    else if (snapshot.rsi14 >= 80) signal = "strong_sell";
+    else if (snapshot.rsi14 <= 30) signal = "buy";
+    else if (snapshot.rsi14 <= 20) signal = "strong_buy";
+    signals.push({
+      indicator: "RSI (14)",
+      value: snapshot.rsi14,
+      signal,
+      description:
+        snapshot.rsi14 >= 70
+          ? "Overbought territory — potential reversal or pullback"
+          : snapshot.rsi14 <= 30
+          ? "Oversold territory — potential bounce"
+          : "Neutral momentum",
+    });
+  }
+
+  if (snapshot.macd !== null) {
+    const bullish = snapshot.macd.macd > snapshot.macd.signal;
+    const strong = Math.abs(snapshot.macd.histogram) > Math.abs(snapshot.macd.macd) * 0.1;
+    signals.push({
+      indicator: "MACD",
+      value: round(snapshot.macd.histogram, 5),
+      signal: bullish ? (strong ? "strong_buy" : "buy") : strong ? "strong_sell" : "sell",
+      description: bullish ? "MACD line above signal line — bullish momentum" : "MACD line below signal line — bearish momentum",
+    });
+  }
+
+  if (snapshot.sma20 !== null && snapshot.sma50 !== null) {
+    const bullish = snapshot.sma20 > snapshot.sma50;
+    signals.push({
+      indicator: "SMA 20/50 Cross",
+      value: round(snapshot.sma20 - snapshot.sma50, 5),
+      signal: bullish ? "buy" : "sell",
+      description: bullish ? "Short-term average above medium-term — uptrend bias" : "Short-term average below medium-term — downtrend bias",
+    });
+  }
+
+  if (snapshot.sma200 !== null) {
+    const bullish = currentPrice > snapshot.sma200;
+    signals.push({
+      indicator: "Price vs SMA 200",
+      value: round(currentPrice - snapshot.sma200, 5),
+      signal: bullish ? "buy" : "sell",
+      description: bullish ? "Price trading above the 200-period average — long-term uptrend" : "Price trading below the 200-period average — long-term downtrend",
+    });
+  }
+
+  if (snapshot.bollingerBands !== null) {
+    const { upper, lower } = snapshot.bollingerBands;
+    let signal: SignalStrength = "neutral";
+    let description = "Price trading within normal volatility bands";
+    if (currentPrice >= upper) {
+      signal = "sell";
+      description = "Price at/above upper Bollinger Band — potential overextension";
+    } else if (currentPrice <= lower) {
+      signal = "buy";
+      description = "Price at/below lower Bollinger Band — potential oversold bounce";
+    }
+    signals.push({ indicator: "Bollinger Bands", value: round(currentPrice, 5), signal, description });
+  }
+
+  if (snapshot.stochastic !== null) {
+    const { k, d } = snapshot.stochastic;
+    let signal: SignalStrength = "neutral";
+    if (k >= 80 && k > d) signal = "sell";
+    else if (k <= 20 && k > d) signal = "buy";
+    signals.push({
+      indicator: "Stochastic",
+      value: round(k, 2),
+      signal,
+      description: k >= 80 ? "Overbought with %K crossing" : k <= 20 ? "Oversold with %K crossing" : "No extreme reading",
+    });
+  }
+
+  if (snapshot.adx14 !== null) {
+    const trending = snapshot.adx14 >= 25;
+    signals.push({
+      indicator: "ADX (14)",
+      value: snapshot.adx14,
+      signal: "neutral",
+      description: trending ? "Strong trend in effect — favors trend-following strategies" : "Weak or no clear trend — favors range strategies",
+    });
+  }
+
+  return signals;
+}
+
+/** Aggregates individual signals into a single confluence score (-100 to 100) and overall bias. */
+export function computeConfluence(signals: IndicatorSignal[]): { score: number; bias: SignalStrength } {
+  const weights: Record<SignalStrength, number> = {
+    strong_buy: 2,
+    buy: 1,
+    neutral: 0,
+    sell: -1,
+    strong_sell: -2,
+  };
+
+  // ADX is a strength indicator, not directional — exclude it from the score
+  const directional = signals.filter((s) => s.indicator !== "ADX (14)");
+  if (directional.length === 0) return { score: 0, bias: "neutral" };
+
+  const total = directional.reduce((sum, s) => sum + weights[s.signal], 0);
+  const maxPossible = directional.length * 2;
+  const score = round((total / maxPossible) * 100, 1);
+
+  return { score, bias: scoreToSignal(score) };
+}
